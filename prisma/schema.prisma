@@ -1,0 +1,204 @@
+// prisma/schema.prisma
+// Inventra — Database schema
+// Run: npx prisma migrate dev --name init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS — mirror on-chain contract enums
+// ============================================================
+
+enum ItemStatus {
+  ACTIVE
+  TRANSFERRED
+  CONSUMED
+  FLAGGED
+}
+
+enum ItemCategory {
+  RAW_MATERIAL
+  FINISHED_GOODS
+  EQUIPMENT
+  PACKAGING
+  CONSUMABLE
+  OTHER
+}
+
+enum NotificationType {
+  ITEM_REGISTERED
+  ITEM_TRANSFERRED
+  ITEM_FLAGGED
+  ITEM_UNFLAGGED
+  ITEM_CONSUMED
+  STOCK_ADJUSTED
+  STOCK_LOW           // triggered by backend when quantity falls below threshold
+  WAREHOUSE_DEACTIVATED
+  TRANSFER_RECEIVED   // notify destination owner
+}
+
+enum UserRole {
+  OWNER             // business owner — can register items, transfer, adjust
+  WAREHOUSE_MANAGER // can view warehouse stock, cannot transfer
+  AUDITOR           // read-only access to full audit trail
+  ADMIN             // platform admin — can flag, unflag, manage warehouses
+}
+
+// ============================================================
+// MODELS
+// ============================================================
+
+model User {
+  id             String    @id @default(uuid())
+  stellarAddress String    @unique
+  email          String?   @unique
+  name           String?
+  company        String?
+  role           UserRole  @default(OWNER)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  // Relations
+  ownedItems     InventoryItem[]   @relation("ItemOwner")
+  notifications  Notification[]
+  adjustments    StockAdjustment[]
+
+  @@map("users")
+}
+
+model Warehouse {
+  id                  String   @id  // matches on-chain warehouse_id
+  name                String
+  managerAddress      String
+  location            String?  // off-chain — physical address or description
+  isActive            Boolean  @default(true)
+  itemCount           Int      @default(0)
+  txHash              String?  // on-chain registration tx
+  registeredAtLedger  Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  // Relations
+  items              InventoryItem[]  @relation("WarehouseItems")
+  incomingTransfers  Transfer[]       @relation("DestinationWarehouse")
+  outgoingTransfers  Transfer[]       @relation("SourceWarehouse")
+
+  @@map("warehouses")
+}
+
+model InventoryItem {
+  id                  String       @id  // matches on-chain item_id / SKU
+  name                String
+  description         String?      // off-chain — detailed description
+  category            ItemCategory
+  ownerAddress        String
+  warehouseId         String
+  quantity            Int
+  unit                String       // "kg", "units", "boxes" etc.
+  batchNumber         String?
+  status              ItemStatus   @default(ACTIVE)
+  lowStockThreshold   Int?         // backend-only — triggers LOW_STOCK notification
+  tags                String[]     // off-chain labels for filtering
+  imageUrl            String?      // off-chain product image
+  txHash              String?      // on-chain registration tx
+  registeredAtLedger  Int?
+  updatedAtLedger     Int?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  // Relations
+  owner         User            @relation("ItemOwner", fields: [ownerAddress], references: [stellarAddress])
+  warehouse     Warehouse       @relation("WarehouseItems", fields: [warehouseId], references: [id])
+  transfers     Transfer[]
+  adjustments   StockAdjustment[]
+  events        ChainEvent[]
+
+  @@map("inventory_items")
+}
+
+model Transfer {
+  id                    String   @id  // matches on-chain transfer_id
+  itemId                String
+  fromOwnerAddress      String
+  toOwnerAddress        String
+  fromWarehouseId       String
+  toWarehouseId         String
+  quantity              Int
+  note                  String?
+  txHash                String?
+  transferredAtLedger   Int?
+  createdAt             DateTime @default(now())
+
+  // Relations
+  item             InventoryItem @relation(fields: [itemId],           references: [id])
+  fromWarehouse    Warehouse     @relation("SourceWarehouse",      fields: [fromWarehouseId], references: [id])
+  toWarehouse      Warehouse     @relation("DestinationWarehouse",  fields: [toWarehouseId],   references: [id])
+
+  @@index([itemId])
+  @@index([fromOwnerAddress])
+  @@index([toOwnerAddress])
+  @@map("transfers")
+}
+
+model StockAdjustment {
+  id                  String   @id  // matches on-chain adjustment_id
+  itemId              String
+  adjustedByAddress   String
+  previousQuantity    Int
+  newQuantity         Int
+  reason              String
+  txHash              String?
+  adjustedAtLedger    Int?
+  createdAt           DateTime @default(now())
+
+  // Relations
+  item        InventoryItem @relation(fields: [itemId],              references: [id])
+  adjustedBy  User          @relation(fields: [adjustedByAddress],   references: [stellarAddress])
+
+  @@index([itemId])
+  @@map("stock_adjustments")
+}
+
+model ChainEvent {
+  id         String   @id @default(uuid())
+  itemId     String?
+  eventName  String
+  ledger     Int
+  txHash     String
+  payload    Json
+  processed  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  // Relations
+  item InventoryItem? @relation(fields: [itemId], references: [id])
+
+  @@index([itemId])
+  @@index([eventName])
+  @@index([processed])
+  @@map("chain_events")
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType
+  title     String
+  message   String
+  data      Json?
+  read      Boolean          @default(false)
+  emailSent Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  // Relations
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([read])
+  @@map("notifications")
+}
